@@ -1,0 +1,78 @@
+#!/bin/bash
+#
+# Create a small jpg version of a file with no metadata, intended for sharing online.
+
+set -u
+
+# Configuration
+MAX_BOUND="2048x2048"
+QUALITY=85
+
+# 1. Dependency checks
+if [[ ! -x /opt/homebrew/bin/imageoptim ]]; then
+  printf 'ImageOptim CLI missing. Install it via: brew install imageoptim-cli\n' >&2
+  exit 1
+fi
+
+if [[ ! -d "/Applications/ImageOptim.app" && ! -d "$HOME/Applications/ImageOptim.app" ]]; then
+  printf 'ImageOptim.app missing. Please install ImageOptim.app in your Applications folder.\n' >&2
+  exit 1
+fi
+
+if [[ ! -x /opt/homebrew/bin/magick ]]; then
+  printf 'ImageMagick CLI (magick) missing. Install it via: brew install imagemagick\n' >&2
+  exit 1
+fi
+
+# 2. Main processing loop
+out_files=()
+
+for file in "$@"; do
+  if [[ ! -f "$file" ]]; then
+    printf 'File not found: %s\n' "$file" >&2
+    exit 1
+  fi
+
+  # Extract extension in lowercase (compatible with macOS default Bash 3.2)
+  ext="${file##*.}"
+  ext_lower=$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')
+
+  out=""
+
+  case "$ext_lower" in
+    jpg|jpeg)
+      # Already a JPEG — pass through directly without re-encoding
+      out="$file"
+      ;;
+    heic|webp|png|tif|tiff|jxl)
+      # Convert and bound to max dimensions via ImageMagick (no upscaling)
+      out="${file%.*}.jpg"
+      if ! /opt/homebrew/bin/magick "$file" -resize "${MAX_BOUND}>" -quality "$QUALITY" "$out"; then
+        printf 'Failed to convert: %s\n' "$file" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      # Skip unsupported formats with a warning to stderr
+      printf 'Skipping %s (.%s is unsupported)\n' "$file" "$ext" >&2
+      continue
+      ;;
+  esac
+
+  out_files+=("$out")
+done
+
+# 3. Batch ImageOptim execution and stdout reporting
+if (( ${#out_files[@]} > 0 )); then
+  if ! /opt/homebrew/bin/imageoptim "${out_files[@]}"; then
+    printf 'ImageOptim failed while optimizing output files.\n' >&2
+    exit 1
+  fi
+
+  # for posterity, old ways of calling ImageOptim:
+  # open -a /Applications/ImageOptim.app "$out"
+  # /Applications/ImageOptim.app/Contents/MacOS/ImageOptim "$out"
+
+  printf '%s\n' "${out_files[@]}"
+
+fi
