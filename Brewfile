@@ -85,7 +85,6 @@ brew "pipx"
 
 # Developer tools
 brew "ansible"
-brew "black"
 brew "colordiff"
 brew "hugo"
 brew "jq"
@@ -93,6 +92,7 @@ brew "prettier"
 brew "qrencode"
 brew "shellcheck"
 brew "sqlite"
+# brew "black"  use `uv tool install ruff`
 
 ###############################################################################
 # Audio, Video, and other media
