@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import queue
 import shutil
@@ -14,13 +15,19 @@ from collections.abc import Callable, Collection, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO, TypeVar
+from typing import Any, Literal, TextIO, TypeVar, overload
+from weakref import WeakKeyDictionary
 
 from .helpers import natural_sort
 
 CONFIRM_CLOSE_CHOICES = ("never", "always", "issues")
 DEFAULT_CONFIRM_CLOSE = "issues"
 EXCLUDED_DIR_NAMES: frozenset[str] = frozenset({"#recycle", "@eadir"})
+
+# Ensure Homebrew binaries (e.g. exiftool, magick) are available in case this is
+# run from a limited environment like Automator.
+os.environ["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{os.environ.get('PATH', '')}"
+
 
 # Callback signature: (completed, total_or_none, message) -> continue_running
 OnProgressCallback = Callable[[int, int | None, str], bool | None]
@@ -29,129 +36,13 @@ SetupT = TypeVar("SetupT")
 ResultT = TypeVar("ResultT")
 
 
-def detect_gui_default(*, stdin: TextIO | None = None) -> bool:
-    """Auto-detect whether GUI should be used when neither --gui nor --console is set.
+@dataclass(frozen=True)
+class NumericBounds:
+    """Optional inclusive min/max bounds for a numeric CLI argument."""
 
-    Returns True when not attached to an interactive terminal (e.g., Automator,
-    cron, or launchd), and False when running in a standard TTY console.
-    """
-    stream = stdin if stdin is not None else sys.stdin
-    try:
-        is_tty = bool(stream and stream.isatty())
-    except Exception:  # noqa: BLE001
-        is_tty = False
-
-    term = os.environ.get("TERM", "").strip().lower()
-    return bool(not is_tty or term in ("", "dumb"))
-
-
-def _is_excluded_part(part: str, *, skip_dotfiles: bool = True) -> bool:
-    """Return True if a path component is a dotfile/dotdir or an excluded directory."""
-    if skip_dotfiles and part.startswith("."):
-        return True
-    return part.lower() in EXCLUDED_DIR_NAMES
-
-
-def _has_excluded_component(
-    path: Path, root: Path | None = None, *, skip_dotfiles: bool = True
-) -> bool:
-    """Return True if any path component is excluded or a dotfile/dotdir."""
-    parts: tuple[str, ...]
-    if root is not None:
-        try:
-            parts = path.relative_to(root).parts
-        except ValueError:
-            parts = (path.name,)
-    else:
-        parts = path.parts
-
-    return any(_is_excluded_part(part, skip_dotfiles=skip_dotfiles) for part in parts)
-
-
-def _normalize_extensions(
-    extensions: Collection[str] | None,
-) -> frozenset[str] | None:
-    """Normalize allowed extensions to lowercase strings with a leading dot."""
-    if extensions is None:
-        return None
-    return frozenset(
-        ext.lower() if ext.startswith(".") else f".{ext.lower()}" for ext in extensions
-    )
-
-
-def _is_allowed_extension(
-    path: Path, normalized_extensions: frozenset[str] | None
-) -> bool:
-    """Return True if `path` matches `normalized_extensions` or no filter is provided."""
-    if normalized_extensions is None:
-        return True
-    return path.suffix.lower() in normalized_extensions
-
-
-def _scan_for_files(
-    raw_paths: Sequence[str | Path],
-    app: App,
-    *,
-    recursive: bool = False,
-    allowed_extensions: Collection[str] | None = None,
-    skip_dotfiles: bool = True,
-    error_if_unsupported: bool = True,
-) -> list[Path]:
-    """Expand files and directories into a deduplicated, naturally sorted list of file paths."""
-    normalized_extensions = _normalize_extensions(allowed_extensions)
-    collected: dict[Path, Path] = {}
-
-    for raw in raw_paths:
-        target = Path(raw)
-        if not target.exists():
-            app.error(f"Path not found: {target}")
-            continue
-
-        if target.is_file():
-            if skip_dotfiles and target.name.startswith("."):
-                msg = f"Skipping {target} (dotfiles are unsupported)"
-                if error_if_unsupported:
-                    app.error(msg)
-                else:
-                    app.warn(msg)
-                continue
-
-            if not _is_allowed_extension(target, normalized_extensions):
-                ext_label = target.suffix or "no extension"
-                msg = f"Skipping {target} ({ext_label} is unsupported)"
-                if error_if_unsupported:
-                    app.error(msg)
-                else:
-                    app.warn(msg)
-                continue
-
-            collected.setdefault(target.resolve(), target)
-            continue
-
-        if target.is_dir():
-            if skip_dotfiles and target.name.startswith("."):
-                msg = f"Skipping {target} (dotfile directories are unsupported)"
-                if error_if_unsupported:
-                    app.error(msg)
-                else:
-                    app.warn(msg)
-                continue
-
-            candidates = target.rglob("*") if recursive else target.iterdir()
-            for candidate in candidates:
-                if not candidate.is_file():
-                    continue
-                if _has_excluded_component(
-                    candidate, target, skip_dotfiles=skip_dotfiles
-                ):
-                    continue
-                if not _is_allowed_extension(candidate, normalized_extensions):
-                    ext_label = candidate.suffix or "no extension"
-                    app.warn(f"Skipping {candidate} ({ext_label} is unsupported)")
-                    continue
-                collected.setdefault(candidate.resolve(), candidate)
-
-    return sorted(collected.values(), key=lambda p: natural_sort(str(p)))
+    min_val: float | None = None
+    max_val: float | None = None
+    as_int: bool = False
 
 
 @dataclass
@@ -407,11 +298,13 @@ class App:
     def __init__(
         self,
         name: str,
+        description: str,
         *,
         argv: Sequence[str] | None = None,
         confirm_close: str = DEFAULT_CONFIRM_CLOSE,
         log_file: Path | None = None,
         required_tools: Collection[str] | None = None,
+        prompt_args: Sequence[str] | None = None,
         cancel_event: threading.Event | None = None,
         console_stream: TextIO | None = None,
     ) -> None:
@@ -429,24 +322,56 @@ class App:
         self.required_tools: tuple[str, ...] = (
             tuple(required_tools) if required_tools else ()
         )
+        self._prompt_dests: list[str] = []
+        if prompt_args:
+            for item in prompt_args:
+                normalized = item.replace("-", "_")
+                if normalized not in self._prompt_dests:
+                    self._prompt_dests.append(normalized)
+
         self.cancel_event: threading.Event = cancel_event or threading.Event()
         self.args: argparse.Namespace | None = None
+        self.dry_run: bool = False
+        self.debug_enabled: bool = False
+        self._action_bounds: WeakKeyDictionary[argparse.Action, NumericBounds] = (
+            WeakKeyDictionary()
+        )
+        self._argument_groups: dict[str, argparse._ArgumentGroup] = {}
 
         self.parser: argparse.ArgumentParser = argparse.ArgumentParser(prog=name)
-        mode_group = self.parser.add_mutually_exclusive_group()
-        mode_group.add_argument(
+        self.parser.description = description
+        mode_group = self.argument_group(exclusive=True)
+        self.add_argument(
             "-g",
             "--gui",
+            group=mode_group,
             action="store_true",
             help="Force a GUI progress window",
         )
-        mode_group.add_argument(
+        self.add_argument(
             "-C",
             "--console",
+            group=mode_group,
             action="store_true",
             help="Force console output instead of a GUI window",
         )
-        self.parser.add_argument(
+        self.add_argument(
+            "-n",
+            "--dry-run",
+            action="store_true",
+            help="Dry-run mode (show what would be done without actually doing it)",
+        )
+        self.add_argument(
+            "--debug",
+            action="store_true",
+            help="Enable verbose debug logging",
+        )
+        self.add_argument(
+            "--prompt",
+            action="store_true",
+            help="Show an interactive options dialog before running",
+        )
+        self.add_argument(
             "--confirm-close",
             choices=CONFIRM_CLOSE_CHOICES,
             default=self.confirm_close,
@@ -455,13 +380,13 @@ class App:
                 "'never', 'always', or 'issues' (default: %(default)s)"
             ),
         )
-        self.parser.add_argument(
+        self.add_argument(
             "--log-file",
             type=Path,
             default=self.log_file,
             help="Optional path to write a persistent log file",
         )
-        self.parser.add_argument(
+        self.add_argument(
             "files",
             nargs="*",
             default=[],
@@ -474,9 +399,19 @@ class App:
         )
         self._state_lock: threading.Lock = threading.Lock()
         self._io_lock: threading.Lock = threading.Lock()
+        self._prompt_cancelled: bool = False
         self._file_handle: TextIO | None = None
         self._dialog: _TkinterProgressDialog | None = None
         self._is_closed: bool = False
+
+    # ------------------------------------------------------------------
+    # Properties & environment helpers
+    # ------------------------------------------------------------------
+
+    @property
+    def prompt_args(self) -> tuple[str, ...]:
+        """Configured argument `dest` names shown in the interactive options dialog."""
+        return tuple(self._prompt_dests)
 
     @property
     def is_closed(self) -> bool:
@@ -493,19 +428,531 @@ class App:
         """True when the Tkinter dialog was successfully initialized."""
         return self._dialog is not None
 
-    def run_cmd(self, cmd: list[str], quiet: bool = False) -> bool:
+    @staticmethod
+    def detect_gui_default(*, stdin: TextIO | None = None) -> bool:
+        """Auto-detect whether GUI should be used when neither --gui nor --console is set."""
+        stream = stdin if stdin is not None else sys.stdin
+        try:
+            is_tty = bool(stream and stream.isatty())
+        except Exception:  # noqa: BLE001
+            is_tty = False
+
+        term = os.environ.get("TERM", "").strip().lower()
+        return bool(not is_tty or term in ("", "dumb"))
+
+    @staticmethod
+    def detect_option_alt_held() -> bool:
+        """Best-effort check for whether Option (macOS) or Alt (Win/Linux) is held down."""
+        try:
+            if sys.platform == "darwin":
+                cg = ctypes.CDLL(
+                    "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+                )
+                cg.CGEventSourceKeyState.argtypes = [ctypes.c_uint32, ctypes.c_uint16]
+                cg.CGEventSourceKeyState.restype = ctypes.c_bool
+                combined_session_state = 1
+                vk_option_left = 0x3A
+                vk_option_right = 0x3D
+                return bool(
+                    cg.CGEventSourceKeyState(combined_session_state, vk_option_left)
+                    or cg.CGEventSourceKeyState(combined_session_state, vk_option_right)
+                )
+
+            if sys.platform == "win32":
+                user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+                vk_menu = 0x12
+                return bool(user32.GetAsyncKeyState(vk_menu) & 0x8000)
+
+            if os.environ.get("DISPLAY"):
+                x11 = ctypes.CDLL("libX11.so.6")
+                x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+                x11.XOpenDisplay.restype = ctypes.c_void_p
+                x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+                x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+                x11.XKeysymToKeycode.restype = ctypes.c_uint8
+                x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+
+                dpy = x11.XOpenDisplay(None)
+                if not dpy:
+                    return False
+                try:
+                    keys = (ctypes.c_char * 32)()
+                    x11.XQueryKeymap(dpy, keys)
+                    raw_bytes = bytes(keys)
+                    for keysym in (0xFFE9, 0xFFEA):
+                        keycode = x11.XKeysymToKeycode(dpy, keysym)
+                        if keycode and (raw_bytes[keycode // 8] & (1 << (keycode % 8))):
+                            return True
+                    return False
+                finally:
+                    x11.XCloseDisplay(dpy)
+        except Exception:  # noqa: BLE001
+            return False
+
+        return False
+
+    # ------------------------------------------------------------------
+    # Argument registration, bounds & interactive prompt dialog
+    # ------------------------------------------------------------------
+
+    def argument_group(
+        self,
+        title: str | None = None,
+        *,
+        description: str | None = None,
+        exclusive: bool = False,
+        required: bool = False,
+    ) -> argparse._ArgumentGroup:
+        """Create or retrieve a standard or mutually exclusive argument group on `self.parser`."""
+        if exclusive:
+            if title is not None and title in self._argument_groups:
+                return self._argument_groups[title]
+            grp = self.parser.add_mutually_exclusive_group(required=required)
+            if title is not None:
+                self._argument_groups[title] = grp
+            return grp
+
+        if title is not None and title in self._argument_groups:
+            return self._argument_groups[title]
+
+        grp = self.parser.add_argument_group(title=title, description=description)
+        if title is not None:
+            self._argument_groups[title] = grp
+        return grp
+
+    def add_argument(
+        self,
+        *args: Any,
+        group: argparse._ArgumentGroup | str | None = None,
+        min_val: float | None = None,
+        max_val: float | None = None,
+        as_int: bool = False,
+        prompt: bool = False,
+        **kwargs: Any,
+    ) -> argparse.Action:
+        """Register a CLI argument on `self.parser` (or `group`) with optional bounds and prompt flag."""
+        if isinstance(group, str):
+            target: argparse._ActionsContainer = self.argument_group(group)
+        elif group is not None:
+            target = group
+        else:
+            target = self.parser
+
+        action = target.add_argument(*args, **kwargs)
+
+        if min_val is not None or max_val is not None or as_int:
+            self.set_arg_bounds(
+                action,
+                min_val=min_val,
+                max_val=max_val,
+                as_int=as_int,
+            )
+
+        if prompt and action.dest and action.dest not in self._prompt_dests:
+            self._prompt_dests.append(action.dest)
+
+        return action
+
+    def set_arg_bounds(
+        self,
+        action: argparse.Action,
+        *,
+        min_val: float | None = None,
+        max_val: float | None = None,
+        as_int: bool = False,
+    ) -> argparse.Action:
+        """Attach numeric bounds metadata to an argparse Action on this App."""
+        self._action_bounds[action] = NumericBounds(
+            min_val=min_val,
+            max_val=max_val,
+            as_int=as_int,
+        )
+        return action
+
+    def get_arg_bounds(self, action: argparse.Action) -> NumericBounds | None:
+        """Retrieve numeric bounds metadata for an argparse Action on this App."""
+        return self._action_bounds.get(action)
+
+    def find_action(self, dest: str) -> argparse.Action | None:
+        """Find the argparse Action matching `dest` (normalizing '-' to '_')."""
+        target_dest = dest.replace("-", "_")
+        for action in self.parser._actions:
+            if action.dest == target_dest:
+                return action
+        return None
+
+    @staticmethod
+    def _coerce_bounded_number(
+        raw_value: Any, bounds: NumericBounds, label: str
+    ) -> int | float:
+        """Parse and validate a numeric value against `bounds`, raising ValueError if invalid."""
+        if isinstance(raw_value, bool):
+            raise ValueError(f"{label} must be a number, not a boolean.")
+
+        if bounds.as_int:
+            val: int | float = int(str(raw_value).strip())
+        else:
+            val = float(str(raw_value).strip())
+
+        if bounds.min_val is not None and val < bounds.min_val:
+            raise ValueError(f"{label} ({val}) must be >= {bounds.min_val}.")
+        if bounds.max_val is not None and val > bounds.max_val:
+            raise ValueError(f"{label} ({val}) must be <= {bounds.max_val}.")
+
+        return val
+
+    def coerce_arg_bounds(self, dest: str, value: Any) -> int | float:
+        """Validate and coerce `value` using bounds attached to `dest`, or raise ValueError."""
+        action = self.find_action(dest)
+        bounds = self.get_arg_bounds(action) if action is not None else None
+        if bounds is None:
+            if isinstance(value, bool):
+                raise ValueError(f"{dest} must be a number, not a boolean.")
+            return int(value) if isinstance(value, int) else float(value)
+        return self._coerce_bounded_number(value, bounds, dest)
+
+    def prompt_for_args(self, args: argparse.Namespace) -> argparse.Namespace:
+        """Show a Tkinter dialog allowing interactive overrides for `self.prompt_args`."""
+        self._prompt_cancelled = False
+        if not self._prompt_dests:
+            return args
+
+        try:
+            import tkinter as tk
+            from tkinter import messagebox, ttk
+        except Exception:  # noqa: BLE001
+            return args
+
+        selected_actions: list[argparse.Action] = []
+        for name in self._prompt_dests:
+            action = self.find_action(name)
+            if action is not None and action.dest not in (None, "help"):
+                selected_actions.append(action)
+
+        if not selected_actions:
+            return args
+
+        try:
+            root = tk.Tk()
+        except Exception:  # noqa: BLE001
+            return args
+
+        root.withdraw()
+        root.title(f"{self.name} — Options")
+        root.resizable(True, False)
+        root.attributes("-topmost", True)
+        root.columnconfigure(1, weight=1)
+
+        frame = ttk.Frame(root, padding=16)
+        frame.grid(row=0, column=0, sticky="nsew")
+        frame.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            frame,
+            text="Select options for this run:",
+            font=("TkDefaultFont", 12, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+
+        field_specs: list[tuple[argparse.Action, str, Any, dict[str, Any]]] = []
+
+        for row_idx, action in enumerate(selected_actions, start=1):
+            current_val = getattr(args, action.dest, action.default)
+            label_text = (
+                action.option_strings[-1] if action.option_strings else action.dest
+            )
+            bounds = self.get_arg_bounds(action)
+
+            is_bool = (
+                isinstance(
+                    action, (argparse._StoreTrueAction, argparse._StoreFalseAction)
+                )
+                or action.type is bool
+                or isinstance(current_val, bool)
+            )
+
+            if is_bool:
+                ttk.Label(frame, text=label_text).grid(
+                    row=row_idx, column=0, sticky="w", padx=(0, 12), pady=6
+                )
+                var = tk.BooleanVar(value=bool(current_val))
+                ttk.Checkbutton(frame, variable=var).grid(
+                    row=row_idx, column=1, sticky="w", pady=6
+                )
+                field_specs.append((action, "bool", var, {}))
+            elif action.choices is not None:
+                ttk.Label(frame, text=label_text).grid(
+                    row=row_idx, column=0, sticky="w", padx=(0, 12), pady=6
+                )
+                choice_items = list(action.choices)
+                display_labels = [str(c) for c in choice_items]
+                label_to_val = dict(zip(display_labels, choice_items))
+                initial_label = str(current_val) if current_val is not None else ""
+                if initial_label not in label_to_val and display_labels:
+                    initial_label = display_labels[0]
+                var = tk.StringVar(value=initial_label)
+                combo = ttk.Combobox(
+                    frame,
+                    textvariable=var,
+                    values=display_labels,
+                    state="readonly",
+                )
+                combo.grid(row=row_idx, column=1, sticky="ew", pady=6)
+                field_specs.append((action, "choice", var, label_to_val))
+            else:
+                if bounds is not None and (
+                    bounds.min_val is not None or bounds.max_val is not None
+                ):
+                    lo = "-inf" if bounds.min_val is None else str(bounds.min_val)
+                    hi = "+inf" if bounds.max_val is None else str(bounds.max_val)
+                    label_text = f"{label_text} [{lo}..{hi}]"
+                ttk.Label(frame, text=label_text).grid(
+                    row=row_idx, column=0, sticky="w", padx=(0, 12), pady=6
+                )
+                initial_str = "" if current_val is None else str(current_val)
+                var = tk.StringVar(value=initial_str)
+                entry = ttk.Entry(frame, textvariable=var)
+                entry.grid(row=row_idx, column=1, sticky="ew", pady=6)
+                field_specs.append((action, "text", var, {}))
+
+        closed = False
+
+        def _close_dialog() -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            try:
+                root.attributes("-topmost", False)
+                root.withdraw()
+                root.update_idletasks()
+                root.update()
+                root.quit()
+                root.destroy()
+                root.update_idletasks()
+            except tk.TclError:
+                pass
+
+        def _on_cancel() -> None:
+            self._prompt_cancelled = True
+            _close_dialog()
+
+        def _on_ok() -> None:
+            updated_values: dict[str, Any] = {}
+
+            for action, kind, var, label_to_val in field_specs:
+                if kind == "bool":
+                    updated_values[action.dest] = bool(var.get())
+                elif kind == "choice":
+                    chosen = label_to_val.get(var.get(), var.get())
+                    if callable(action.type) and chosen is not None:
+                        try:
+                            chosen = action.type(chosen)
+                        except Exception as exc:  # noqa: BLE001
+                            messagebox.showerror(
+                                "Invalid Value",
+                                f"Invalid value for {action.dest}: {exc}",
+                                parent=root,
+                            )
+                            return
+                    updated_values[action.dest] = chosen
+                else:
+                    raw_text = var.get()
+                    bounds = self.get_arg_bounds(action)
+                    if bounds is not None:
+                        try:
+                            updated_values[action.dest] = self._coerce_bounded_number(
+                                raw_text, bounds, action.dest
+                            )
+                        except ValueError as exc:
+                            messagebox.showerror(
+                                "Invalid Value",
+                                str(exc),
+                                parent=root,
+                            )
+                            return
+                        continue
+
+                    target_type = action.type
+                    if target_type is None and action.default is not None:
+                        target_type = type(action.default)
+
+                    if raw_text == "" and action.default is None:
+                        updated_values[action.dest] = None
+                    elif callable(target_type) and target_type is not str:
+                        try:
+                            updated_values[action.dest] = target_type(raw_text)
+                        except Exception as exc:  # noqa: BLE001
+                            messagebox.showerror(
+                                "Invalid Value",
+                                f"Invalid value for {action.dest} ({raw_text!r}): {exc}",
+                                parent=root,
+                            )
+                            return
+                    else:
+                        updated_values[action.dest] = raw_text
+
+            for dest, val in updated_values.items():
+                setattr(args, dest, val)
+            self._prompt_cancelled = False
+            _close_dialog()
+
+        btn_row = len(selected_actions) + 1
+        btn_frame = ttk.Frame(frame)
+        btn_frame.grid(row=btn_row, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(btn_frame, text="Cancel", command=_on_cancel).pack(
+            side="right", padx=(8, 0)
+        )
+        ttk.Button(btn_frame, text="Continue", command=_on_ok).pack(side="right")
+
+        root.protocol("WM_DELETE_WINDOW", _on_cancel)
+        root.update_idletasks()
+        width = root.winfo_width()
+        height = root.winfo_height()
+        screen_w = root.winfo_screenwidth()
+        screen_h = root.winfo_screenheight()
+        x = max((screen_w - width) // 2, 0)
+        y = max((screen_h - height) // 3, 0)
+        root.geometry(f"+{x}+{y}")
+        root.deiconify()
+        try:
+            root.mainloop()
+        finally:
+            _close_dialog()
+        return args
+
+    # ------------------------------------------------------------------
+    # Subprocess & filesystem discovery
+    # ------------------------------------------------------------------
+
+    @overload
+    def run_cmd(
+        self,
+        cmd: list[str],
+        quiet: bool = False,
+        *,
+        capture_output: Literal[False] = False,
+    ) -> bool: ...
+
+    @overload
+    def run_cmd(
+        self,
+        cmd: list[str],
+        quiet: bool = False,
+        *,
+        capture_output: Literal[True],
+    ) -> tuple[bool, str]: ...
+
+    def run_cmd(
+        self,
+        cmd: list[str],
+        quiet: bool = False,
+        *,
+        capture_output: bool = False,
+    ) -> bool | tuple[bool, str]:
         """Execute a subprocess command and optionally report stderr on failure."""
         result = subprocess.run(
             cmd,
             check=False,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture_output else subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
         )
         if result.returncode != 0 and not quiet and result.stderr.strip():
             self.error(result.stderr.strip())
-        return result.returncode == 0
+        ok = result.returncode == 0
+        if capture_output:
+            return ok, result.stdout
+        return ok
+
+    def trash(self, src: Path, message: str | None = None) -> bool:
+        """Move `src` to Trash on macOS (falling back to unlink if unsupported), or unlink elsewhere."""
+        action_msg = message if message else f"Delete: {src}"
+        if self.dry_run:
+            self.info(f"Would {message}" if message else f"Would delete: {src}")
+            return True
+
+        self.info(action_msg)
+
+        if sys.platform == "darwin":
+            if shutil.which("trash") is not None:
+                ok, stderr = self.run_cmd(
+                    ["trash", str(src)],
+                    quiet=True,
+                    capture_output=True,
+                )
+                if ok:
+                    return True
+
+                err_text = stderr.strip()
+                no_trash_folder = (
+                    "Code=3328" in err_text
+                    or "doesn’t have one" in err_text
+                    or "doesn't have one" in err_text
+                )
+                if not no_trash_folder:
+                    self.error(err_text or f"Failed to move to Trash: {src}")
+                    return False
+
+                self.debug(
+                    f"Trash unavailable for {src}; falling back to unlink ({err_text})"
+                )
+            else:
+                self.debug("`trash` command not found; falling back to unlink.")
+
+        try:
+            src.unlink()
+        except OSError as exc:
+            self.error(f"Failed to delete {src}: {exc}")
+            return False
+
+        return True
+
+    @staticmethod
+    def _is_excluded_part(part: str, *, skip_dotfiles: bool = True) -> bool:
+        """Return True if a path component is a dotfile/dotdir or an excluded directory."""
+        if skip_dotfiles and part.startswith("."):
+            return True
+        return part.lower() in EXCLUDED_DIR_NAMES
+
+    @classmethod
+    def _has_excluded_component(
+        cls, path: Path, root: Path | None = None, *, skip_dotfiles: bool = True
+    ) -> bool:
+        """Return True if any path component is excluded or a dotfile/dotdir."""
+        parts: tuple[str, ...]
+        if root is not None:
+            try:
+                parts = path.relative_to(root).parts
+            except ValueError:
+                parts = (path.name,)
+        else:
+            parts = path.parts
+
+        return any(
+            cls._is_excluded_part(part, skip_dotfiles=skip_dotfiles) for part in parts
+        )
+
+    @staticmethod
+    def _normalize_extensions(
+        extensions: Collection[str] | None,
+    ) -> frozenset[str] | None:
+        """Normalize allowed extensions to lowercase strings with a leading dot."""
+        if extensions is None:
+            return None
+        return frozenset(
+            ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+            for ext in extensions
+        )
+
+    @staticmethod
+    def _is_allowed_extension(
+        path: Path, normalized_extensions: frozenset[str] | None
+    ) -> bool:
+        """Return True if `path` matches `normalized_extensions` or no filter is provided."""
+        if normalized_extensions is None:
+            return True
+        return path.suffix.lower() in normalized_extensions
 
     def scan_for_files(
         self,
@@ -516,20 +963,70 @@ class App:
         skip_dotfiles: bool = True,
         error_if_unsupported: bool = True,
     ) -> list[Path]:
-        """Scan paths for files using `self` for logging/error reporting."""
+        """Expand files and directories into a deduplicated, naturally sorted list of file paths."""
         paths = (
             list(raw_paths)
             if raw_paths is not None
             else list(getattr(self.args, "files", ()))
         )
-        return _scan_for_files(
-            paths,
-            self,
-            recursive=recursive,
-            allowed_extensions=allowed_extensions,
-            skip_dotfiles=skip_dotfiles,
-            error_if_unsupported=error_if_unsupported,
-        )
+        normalized_extensions = self._normalize_extensions(allowed_extensions)
+        collected: dict[Path, Path] = {}
+
+        for raw in paths:
+            target = Path(raw)
+            if not target.exists():
+                self.error(f"Path not found: {target}")
+                continue
+
+            if target.is_file():
+                if skip_dotfiles and target.name.startswith("."):
+                    msg = f"Skipping {target} (dotfiles are unsupported)"
+                    if error_if_unsupported:
+                        self.error(msg)
+                    else:
+                        self.warn(msg)
+                    continue
+
+                if not self._is_allowed_extension(target, normalized_extensions):
+                    ext_label = target.suffix or "no extension"
+                    msg = f"Skipping {target} ({ext_label} is unsupported)"
+                    if error_if_unsupported:
+                        self.error(msg)
+                    else:
+                        self.warn(msg)
+                    continue
+
+                collected.setdefault(target.resolve(), target)
+                continue
+
+            if target.is_dir():
+                if skip_dotfiles and target.name.startswith("."):
+                    msg = f"Skipping {target} (dotfile directories are unsupported)"
+                    if error_if_unsupported:
+                        self.error(msg)
+                    else:
+                        self.warn(msg)
+                    continue
+
+                candidates = target.rglob("*") if recursive else target.iterdir()
+                for candidate in candidates:
+                    if not candidate.is_file():
+                        continue
+                    if self._has_excluded_component(
+                        candidate, target, skip_dotfiles=skip_dotfiles
+                    ):
+                        continue
+                    if not self._is_allowed_extension(candidate, normalized_extensions):
+                        ext_label = candidate.suffix or "no extension"
+                        self.warn(f"Skipping {candidate} ({ext_label} is unsupported)")
+                        continue
+                    collected.setdefault(candidate.resolve(), candidate)
+
+        return sorted(collected.values(), key=lambda p: natural_sort(str(p)))
+
+    # ------------------------------------------------------------------
+    # Lifecycle, outputs, progress & logging
+    # ------------------------------------------------------------------
 
     def _init_outputs(self) -> None:
         parsed = self.args
@@ -545,9 +1042,13 @@ class App:
             elif getattr(parsed, "console", False):
                 self.gui = False
             else:
-                self.gui = detect_gui_default()
+                self.gui = self.detect_gui_default()
+            self.dry_run = bool(getattr(parsed, "dry_run", False))
+            self.debug_enabled = bool(getattr(parsed, "debug", False))
         else:
-            self.gui = detect_gui_default()
+            self.gui = self.detect_gui_default()
+            self.dry_run = False
+            self.debug_enabled = False
 
         if self.log_file is not None and self._file_handle is None:
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -570,11 +1071,34 @@ class App:
                 )
 
     def _check_required_tools(self) -> bool:
+        """Check for required tools, including *.app bundles on MacOS"""
         if not self.required_tools:
             return True
-        missing = [tool for tool in self.required_tools if shutil.which(tool) is None]
+
+        missing: list[str] = []
+        for tool in self.required_tools:
+            if tool.lower().endswith(".app"):
+                candidate = Path(tool)
+                found = (
+                    candidate.is_dir()
+                    if candidate.is_absolute()
+                    else any(
+                        (root / tool).is_dir()
+                        for root in (
+                            Path("/Applications"),
+                            Path.home() / "Applications",
+                        )
+                    )
+                )
+            else:
+                found = shutil.which(tool) is not None
+
+            if not found:
+                missing.append(tool)
+
         if not missing:
             return True
+
         for tool in missing:
             self.error(f"Missing required tool: {tool} (install via Homebrew)")
         self.finish("Missing required tools", cancelled=True)
@@ -623,6 +1147,9 @@ class App:
                 )
             )
 
+    def _dry_run_prefix(self, message: str) -> str:
+        return f"[DRY-RUN] {message}" if self.dry_run else message
+
     def _write_text(self, line: str, *, to_console: bool = True) -> None:
         with self._io_lock:
             if to_console and self.console:
@@ -634,27 +1161,38 @@ class App:
 
     def info(self, message: str) -> None:
         """Record an informational message across console, log file, and GUI."""
-        self._write_text(message, to_console=True)
+        formatted = self._dry_run_prefix(message)
+        self._write_text(formatted, to_console=True)
         if self._dialog is not None:
-            self._dialog.enqueue(_UiUpdate(log_line=message, is_issue=False))
+            self._dialog.enqueue(_UiUpdate(log_line=formatted, is_issue=False))
+
+    def debug(self, message: str) -> None:
+        """Record a debug message when --debug is enabled."""
+        if not self.debug_enabled:
+            return
+        formatted = self._dry_run_prefix(f"🪲 Debug: {message}")
+        self._write_text(formatted, to_console=True)
+        if self._dialog is not None:
+            self._dialog.enqueue(_UiUpdate(log_line=formatted, is_issue=False))
 
     def warn(self, message: str) -> None:
         """Record a warning across console, log file, and GUI."""
-        formatted = f"⚠️ Warning: {message}"
+        formatted = self._dry_run_prefix(f"⚠️ Warning: {message}")
         self._write_text(formatted, to_console=True)
         if self._dialog is not None:
             self._dialog.enqueue(_UiUpdate(log_line=formatted, is_issue=True))
 
     def error(self, message: str) -> None:
         """Record an error across console, log file, and GUI."""
-        formatted = f"❌ Error: {message}"
+        formatted = self._dry_run_prefix(f"❌ Error: {message}")
         self._write_text(formatted, to_console=True)
         if self._dialog is not None:
             self._dialog.enqueue(_UiUpdate(log_line=formatted, is_issue=True))
 
     def created(self, name: str) -> None:
         """Shortcut to record a newly created output item across console, log file, and GUI."""
-        line = f"Created: {name}"
+        label = "Would create" if self.dry_run else "Created"
+        line = self._dry_run_prefix(f"{label}: {name}")
         self._write_text(line, to_console=True)
         if self._dialog is not None:
             self._dialog.enqueue(_UiUpdate(log_line=line, is_issue=False))
@@ -685,7 +1223,8 @@ class App:
 
             cur_completed = self.completed
             cur_total = self.total
-            display_msg = message if message else self.task_name
+            raw_msg = message if message else self.task_name
+            display_msg = self._dry_run_prefix(raw_msg) if raw_msg else ""
 
         if self.console and display_msg:
             if cur_total is not None and cur_total > 0:
@@ -727,7 +1266,8 @@ class App:
             cur_completed = self.completed
             cur_total = self.total
 
-        final_message = "Cancelled" if (cancelled and message == "Done") else message
+        base_message = "Cancelled" if (cancelled and message == "Done") else message
+        final_message = self._dry_run_prefix(base_message) if base_message else ""
 
         if self.console and final_message:
             self._write_text(final_message, to_console=True)
@@ -757,13 +1297,48 @@ class App:
         if self._dialog is not None:
             self._dialog.run()
 
+    @contextmanager
+    def sigint_cancel_handler(self) -> Generator[None, None, None]:
+        """First Ctrl-C requests graceful stop after current file; second Ctrl-C force-quits."""
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+
+        def _on_sigint(signum: int, frame: object) -> None:
+            del signum, frame
+            if not self.cancel_event.is_set():
+                self.cancel_event.set()
+                self.warn(
+                    "Cancelling after current file (press Ctrl-C again to force quit)..."
+                )
+                self.mark_cancelling()
+            else:
+                print(f"\n{self.name}: Force quitting immediately.", file=sys.stderr)
+                os._exit(130)
+
+        prev_handler = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _on_sigint)
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGINT, prev_handler)
+
     def run(
         self,
         worker: Callable[[App, SetupT | None], ResultT],
         setup: Callable[[App], SetupT] | None = None,
     ) -> ResultT | None:
-        """Parse args, check tools, run optional setup, execute worker under SIGINT/GUI, and close."""
-        self.args = self.parser.parse_args(self.argv)
+        """Parse args, optionally prompt via dialog, check tools, run setup & worker, and close."""
+        parsed = self.parser.parse_args(self.argv)
+        if self._prompt_dests and (
+            bool(getattr(parsed, "prompt", False)) or self.detect_option_alt_held()
+        ):
+            parsed = self.prompt_for_args(parsed)
+            if self._prompt_cancelled:
+                self.args = parsed
+                self.close()
+                return None
+        self.args = parsed
         self._init_outputs()
 
         try:
@@ -775,7 +1350,7 @@ class App:
             else:
                 setup_data = None  # type: ignore[assignment]
 
-            with sigint_cancel_handler(self):
+            with self.sigint_cancel_handler():
                 if self.has_gui:
                     holder: list[ResultT] = []
                     errors: list[BaseException] = []
@@ -806,30 +1381,3 @@ class App:
                 self._file_handle.close()
                 self._file_handle = None
         self._is_closed = True
-
-
-@contextmanager
-def sigint_cancel_handler(app: App) -> Generator[None, None, None]:
-    """First Ctrl-C requests graceful stop after current file; second Ctrl-C force-quits."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    def _on_sigint(signum: int, frame: object) -> None:
-        del signum, frame
-        if not app.cancel_event.is_set():
-            app.cancel_event.set()
-            app.warn(
-                "Cancelling after current file (press Ctrl-C again to force quit)..."
-            )
-            app.mark_cancelling()
-        else:
-            print(f"\n{app.name}: Force quitting immediately.", file=sys.stderr)
-            os._exit(130)
-
-    prev_handler = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGINT, _on_sigint)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGINT, prev_handler)

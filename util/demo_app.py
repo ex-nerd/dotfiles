@@ -19,18 +19,22 @@ if __name__ == "__main__":
 from util.app import App
 
 
-def setup_demo(app: App) -> tuple[bool, float]:
+def setup_demo(app: App) -> tuple[bool, float, str]:
     """Initialize demo task state and read demo-specific CLI flags."""
     assert app.args is not None
     app.set_task_name("Initializing demo...", total=None)
-    return bool(app.args.issues), float(app.args.delay)
+    delay = float(app.coerce_arg_bounds("delay", app.args.delay))
+    return bool(app.args.issues), delay, str(app.args.profile)
 
 
-def run_worker(app: App, options: tuple[bool, float] | None) -> str:
+def run_worker(app: App, options: tuple[bool, float, str] | None) -> str:
     """Simulate a multi-phase script running through App."""
     if options is None:
-        options = (False, 1.0)
-    simulate_issues, step_delay = options
+        options = (False, 0.35, "standard")
+    simulate_issues, step_delay, profile = options
+    app.debug(
+        f"Running with profile={profile!r}, issues={simulate_issues}, delay={step_delay}"
+    )
 
     # ------------------------------------------------------------------
     # Phase 1: Indeterminate progress (total=None)
@@ -119,17 +123,37 @@ def run_worker(app: App, options: tuple[bool, float] | None) -> str:
 
 def build_app(argv: list[str] | None = None) -> App:
     """Create and configure the `App` instance for the feature demo."""
-    app = App("App Feature Demo", argv=argv)
-    app.parser.description = "Demonstrate and test app.py features."
-    app.parser.add_argument(
+    app = App(
+        name="App Feature Demo",
+        description="Demonstrate and test app.py features.",
+        argv=argv,
+        prompt_args=("dry_run",),
+    )
+
+    demo_group = app.argument_group("Demo Options")
+    app.add_argument(
         "--issues",
+        group=demo_group,
         action="store_true",
+        prompt=True,
         help="Emit a sample warning and error to test issue logging and confirm_close='issues'.",
     )
-    app.parser.add_argument(
+    app.add_argument(
+        "--profile",
+        group=demo_group,
+        choices=("standard", "fast", "thorough"),
+        default="standard",
+        prompt=True,
+        help="Demo execution profile (default: %(default)s).",
+    )
+    app.add_argument(
         "--delay",
+        group=demo_group,
         type=float,
         default=0.35,
+        min_val=0.0,
+        max_val=10.0,
+        prompt=True,
         help="Seconds per simulated step (default: %(default)s).",
     )
     return app

@@ -24,7 +24,6 @@ Usage:
 
 from __future__ import annotations
 
-import os
 import sys
 import tempfile
 from pathlib import Path
@@ -62,11 +61,6 @@ SupportedExt = Literal[
     ".dng",
 ]
 
-# Ensure Homebrew binaries (cjxl, exiftool, magick) are available in case this is
-# run from a limited environment like Automator.
-os.environ["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{os.environ.get('PATH', '')}"
-
-
 # ============================================================================
 # Image Inspection, Decoding & Encoding
 # ============================================================================
@@ -92,6 +86,8 @@ def encode_jxl(
         str(src),
         str(dst),
     ]
+    if app.dry_run:
+        return True
     if not app.run_cmd(cmd, quiet=quiet):
         dst.unlink(missing_ok=True)
         if not quiet:
@@ -113,6 +109,8 @@ def encode_via_intermediate(
     context_label: str = "image",
 ) -> bool:
     """Decode src to a temporary PNG, encode to dst, and always remove the intermediate."""
+    if app.dry_run:
+        return True
     intermediate = decode_to_png(src, tmp_dir, idx, app)
     if intermediate is None:
         app.error(f"Failed to decode {context_label}: {src}")
@@ -124,33 +122,26 @@ def encode_via_intermediate(
         intermediate.unlink(missing_ok=True)
 
 
-def _validate_and_normalize_options(app: App) -> tuple[str, str]:
-    """Validate distance/effort options and resolve effective values for encoding."""
+def delete_original(app: App, src: Path) -> None:
+    if app.args and app.args.delete_original:
+        app.trash(src)
+
+
+def validate_and_normalize_options(app: App) -> tuple[str, str]:
+    """Validate distance/effort options against parser bounds and resolve effective values."""
     assert app.args is not None
 
     try:
-        distance_val = float(app.args.distance)
+        distance_val = float(app.coerce_arg_bounds("distance", app.args.distance))
     except ValueError as exc:
-        app.parser.error(
-            f"Invalid distance {app.args.distance!r}: expected a number >= 0."
-        )
+        app.parser.error(str(exc))
         raise SystemExit(2) from exc
-
-    if not (distance_val >= 0.0):
-        app.parser.error(f"Invalid distance {app.args.distance!r}: must be >= 0.")
 
     try:
-        effort_val = int(app.args.effort)
+        effort_val = int(app.coerce_arg_bounds("effort", app.args.effort))
     except ValueError as exc:
-        app.parser.error(
-            f"Invalid effort {app.args.effort!r}: expected an integer from 1 to 9."
-        )
+        app.parser.error(str(exc))
         raise SystemExit(2) from exc
-
-    if not (1 <= effort_val <= 9):
-        app.parser.error(
-            f"Invalid effort {app.args.effort!r}: must be between 1 and 9."
-        )
 
     if app.args.lossless:
         distance_val = 0.0
@@ -161,10 +152,15 @@ def _validate_and_normalize_options(app: App) -> tuple[str, str]:
     return distance, effort
 
 
+# ============================================================================
+# Main Worker Logic
+# ============================================================================
+
+
 def setup_job(app: App) -> tuple[str, str, list[Path]]:
     """Validate CLI options and collect supported input files before starting worker."""
     assert app.args is not None
-    distance, effort = _validate_and_normalize_options(app)
+    distance, effort = validate_and_normalize_options(app)
 
     app.set_task_name("Collecting input files...", total=None)
     app.progress("Scanning input paths...")
@@ -215,6 +211,7 @@ def process_files(app: App, job: tuple[str, str, list[Path]] | None) -> list[Pat
 
             match ext:
                 case ".jxl":
+                    # Keep track of this file but don't count it as "created" nor should we delete it.
                     out_files.append(src)
 
                 case ".jpg" | ".jpeg":
@@ -233,16 +230,19 @@ def process_files(app: App, job: tuple[str, str, list[Path]] | None) -> list[Pat
                         continue
                     out_files.append(dst)
                     app.created(dst.name)
+                    delete_original(app, src)
 
                 case ".png":
                     if encode_jxl(src, dst, src, distance, effort, app):
                         out_files.append(dst)
                         app.created(dst.name)
+                        delete_original(app, src)
 
                 case ".tif" | ".tiff":
                     if encode_jxl(src, dst, src, distance, effort, app, quiet=True):
                         out_files.append(dst)
                         app.created(dst.name)
+                        delete_original(app, src)
                         continue
 
                     if encode_via_intermediate(
@@ -257,6 +257,7 @@ def process_files(app: App, job: tuple[str, str, list[Path]] | None) -> list[Pat
                     ):
                         out_files.append(dst)
                         app.created(dst.name)
+                        delete_original(app, src)
 
                 case ".psd" | ".webp" | ".heic" | ".dng":
                     if encode_via_intermediate(
@@ -264,6 +265,7 @@ def process_files(app: App, job: tuple[str, str, list[Path]] | None) -> list[Pat
                     ):
                         out_files.append(dst)
                         app.created(dst.name)
+                        delete_original(app, src)
 
                 case _ as unreachable:
                     assert_never(unreachable)
@@ -288,35 +290,58 @@ def process_files(app: App, job: tuple[str, str, list[Path]] | None) -> list[Pat
 def build_app(argv: list[str] | None = None) -> App:
     """Create and configure the `make_jxl` App and its CLI argument parser."""
     app = App(
-        "make_jxl",
+        name="make_jxl",
+        description="Convert images to JPEG XL.",
         argv=argv if argv is not None else sys.argv[1:],
         required_tools=("cjxl", "exiftool", "magick", "sips"),
     )
-    app.parser.description = "Convert images to JPEG XL."
-    app.parser.add_argument(
+
+    app.add_argument(
         "-r",
         "--recursive",
         action="store_true",
+        default=False,
         help="Process nested subdirectories when given directory inputs",
     )
-    app.parser.add_argument(
-        "--lossless",
+    app.add_argument(
+        "--delete-original",
         action="store_true",
+        default=False,
+        prompt=True,
+        help="Delete original files after successful conversion",
+    )
+
+    enc_group = app.argument_group("Encoding Options")
+    app.add_argument(
+        "--lossless",
+        group=enc_group,
+        action="store_true",
+        prompt=True,
         help=(
             f"Enable mathematically lossless encoding (-d 0) and bump effort "
             f"to at least {LOSSLESS_MIN_EFFORT}"
         ),
     )
-    app.parser.add_argument(
+    app.add_argument(
         "-d",
         "--distance",
+        group=enc_group,
         default=DEFAULT_DISTANCE,
+        min_val=0.0,
+        max_val=25.0,
+        as_int=False,
+        prompt=True,
         help=f"Butteraugli distance >= 0 (default: {DEFAULT_DISTANCE})",
     )
-    app.parser.add_argument(
+    app.add_argument(
         "-e",
         "--effort",
+        group=enc_group,
         default=DEFAULT_EFFORT,
+        min_val=1,
+        max_val=9,
+        as_int=True,
+        prompt=True,
         help=f"Encoder effort 1-9 (default: {DEFAULT_EFFORT})",
     )
     return app
