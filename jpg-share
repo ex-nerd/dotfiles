@@ -49,7 +49,7 @@ def _render_stripped_jpg(
         str(quality),
         str(dst),
     ]
-    if not app.run_cmd(cmd):
+    if not app.run_cmd(cmd, skip_if_dry_run=True):
         dst.unlink(missing_ok=True)
         app.error(f"Failed to convert: {src}")
         return False
@@ -129,7 +129,9 @@ def process_files(app: App, job: tuple[int, int, list[Path]] | None) -> list[Pat
     if not cancelled and out_files:
         app.set_task_name("Optimizing with ImageOptim...", total=None)
         app.progress(f"Running ImageOptim on {len(out_files)} file(s)...")
-        if not app.run_cmd(["imageoptim", *(str(p) for p in out_files)]):
+        if not app.run_cmd(
+            ["imageoptim", *(str(p) for p in out_files)], skip_if_dry_run=True
+        ):
             app.error("ImageOptim failed while optimizing output files.")
             app.finish("ImageOptim failed", cancelled=True)
             return out_files

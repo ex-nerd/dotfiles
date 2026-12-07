@@ -6,6 +6,7 @@ import argparse
 import ctypes
 import os
 import queue
+import shlex
 import shutil
 import signal
 import subprocess
@@ -15,10 +16,10 @@ from collections.abc import Callable, Collection, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TextIO, TypeVar, overload
+from typing import Any, Literal, TextIO, TypeVar
 from weakref import WeakKeyDictionary
 
-from .helpers import natural_sort
+from .helpers import CommandResult, Status, natural_sort
 
 CONFIRM_CLOSE_CHOICES = ("never", "always", "issues")
 DEFAULT_CONFIRM_CLOSE = "issues"
@@ -585,9 +586,9 @@ class App:
     def _coerce_bounded_number(
         raw_value: Any, bounds: NumericBounds, label: str
     ) -> int | float:
-        """Parse and validate a numeric value against `bounds`, raising ValueError if invalid."""
+        """Parse and validate a numeric value against `bounds`, raising TypeError if invalid."""
         if isinstance(raw_value, bool):
-            raise ValueError(f"{label} must be a number, not a boolean.")
+            raise TypeError(f"{label} must be a number, not a boolean.")
 
         if bounds.as_int:
             val: int | float = int(str(raw_value).strip())
@@ -824,33 +825,19 @@ class App:
     # Subprocess & filesystem discovery
     # ------------------------------------------------------------------
 
-    @overload
     def run_cmd(
         self,
         cmd: list[str],
-        quiet: bool = False,
-        *,
-        capture_output: Literal[False] = False,
-    ) -> bool: ...
-
-    @overload
-    def run_cmd(
-        self,
-        cmd: list[str],
-        quiet: bool = False,
-        *,
-        capture_output: Literal[True],
-    ) -> tuple[bool, str]: ...
-
-    def run_cmd(
-        self,
-        cmd: list[str],
-        quiet: bool = False,
         *,
         capture_output: bool = False,
-    ) -> bool | tuple[bool, str]:
+        skip_if_dry_run: bool = False,
+        log_errors: bool = True,
+    ) -> CommandResult:
         """Execute a subprocess command and optionally report stderr on failure."""
-        result = subprocess.run(
+        self.debug(f"Run command:\n  {shlex.join(cmd)}")
+        if skip_if_dry_run and self.dry_run:
+            return CommandResult(Status.DRY_RUN)
+        raw_result = subprocess.run(
             cmd,
             check=False,
             stdout=subprocess.PIPE if capture_output else subprocess.DEVNULL,
@@ -858,33 +845,36 @@ class App:
             text=True,
             start_new_session=True,
         )
-        if result.returncode != 0 and not quiet and result.stderr.strip():
-            self.error(result.stderr.strip())
-        ok = result.returncode == 0
-        if capture_output:
-            return ok, result.stdout
-        return ok
+        result = CommandResult(
+            Status.SUCCESS if raw_result.returncode == 0 else Status.ERROR,
+            stderr=raw_result.stderr.strip() if raw_result.stderr else "",
+            stdout=raw_result.stdout.strip()
+            if capture_output and raw_result.stdout
+            else "",
+        )
+        if log_errors and not result.ok and result.stderr:
+            self.error(result.stderr)
+        return result
 
     def trash(self, src: Path, message: str | None = None) -> bool:
         """Move `src` to Trash on macOS (falling back to unlink if unsupported), or unlink elsewhere."""
         action_msg = message if message else f"Delete: {src}"
         if self.dry_run:
-            self.info(f"Would {message}" if message else f"Would delete: {src}")
+            self.info(f"🗑️ Would {message}" if message else f"Would delete: {src}")
             return True
-
-        self.info(action_msg)
 
         if sys.platform == "darwin":
             if shutil.which("trash") is not None:
-                ok, stderr = self.run_cmd(
+                result = self.run_cmd(
                     ["trash", str(src)],
-                    quiet=True,
+                    skip_if_dry_run=True,
                     capture_output=True,
                 )
-                if ok:
+                if result.ok:
+                    self.info(f"🗑️ {action_msg}")
                     return True
 
-                err_text = stderr.strip()
+                err_text = result.stderr
                 no_trash_folder = (
                     "Code=3328" in err_text
                     or "doesn’t have one" in err_text
@@ -901,7 +891,8 @@ class App:
                 self.debug("`trash` command not found; falling back to unlink.")
 
         try:
-            src.unlink()
+            self.info(f"🗑️🔥 {action_msg}")
+            src.unlink(missing_ok=True)
         except OSError as exc:
             self.error(f"Failed to delete {src}: {exc}")
             return False
@@ -961,7 +952,7 @@ class App:
         recursive: bool = False,
         allowed_extensions: Collection[str] | None = None,
         skip_dotfiles: bool = True,
-        error_if_unsupported: bool = True,
+        if_unsupported: Literal["error", "warn", "ignore"] = "warn",
     ) -> list[Path]:
         """Expand files and directories into a deduplicated, naturally sorted list of file paths."""
         paths = (
@@ -981,18 +972,18 @@ class App:
             if target.is_file():
                 if skip_dotfiles and target.name.startswith("."):
                     msg = f"Skipping {target} (dotfiles are unsupported)"
-                    if error_if_unsupported:
+                    if if_unsupported == "error":
                         self.error(msg)
-                    else:
+                    elif if_unsupported == "warn":
                         self.warn(msg)
                     continue
 
                 if not self._is_allowed_extension(target, normalized_extensions):
                     ext_label = target.suffix or "no extension"
                     msg = f"Skipping {target} ({ext_label} is unsupported)"
-                    if error_if_unsupported:
+                    if if_unsupported == "error":
                         self.error(msg)
-                    else:
+                    elif if_unsupported == "warn":
                         self.warn(msg)
                     continue
 
@@ -1002,9 +993,9 @@ class App:
             if target.is_dir():
                 if skip_dotfiles and target.name.startswith("."):
                     msg = f"Skipping {target} (dotfile directories are unsupported)"
-                    if error_if_unsupported:
+                    if if_unsupported == "error":
                         self.error(msg)
-                    else:
+                    elif if_unsupported == "warn":
                         self.warn(msg)
                     continue
 
@@ -1018,7 +1009,10 @@ class App:
                         continue
                     if not self._is_allowed_extension(candidate, normalized_extensions):
                         ext_label = candidate.suffix or "no extension"
-                        self.warn(f"Skipping {candidate} ({ext_label} is unsupported)")
+                        if if_unsupported != "ignore":
+                            self.warn(
+                                f"Skipping {candidate} ({ext_label} is unsupported)"
+                            )
                         continue
                     collected.setdefault(candidate.resolve(), candidate)
 
@@ -1161,6 +1155,8 @@ class App:
 
     def info(self, message: str) -> None:
         """Record an informational message across console, log file, and GUI."""
+        if not message:
+            return
         formatted = self._dry_run_prefix(message)
         self._write_text(formatted, to_console=True)
         if self._dialog is not None:
@@ -1168,6 +1164,8 @@ class App:
 
     def debug(self, message: str) -> None:
         """Record a debug message when --debug is enabled."""
+        if not message:
+            return
         if not self.debug_enabled:
             return
         formatted = self._dry_run_prefix(f"🪲 Debug: {message}")
@@ -1177,6 +1175,8 @@ class App:
 
     def warn(self, message: str) -> None:
         """Record a warning across console, log file, and GUI."""
+        if not message:
+            return
         formatted = self._dry_run_prefix(f"⚠️ Warning: {message}")
         self._write_text(formatted, to_console=True)
         if self._dialog is not None:
@@ -1184,6 +1184,8 @@ class App:
 
     def error(self, message: str) -> None:
         """Record an error across console, log file, and GUI."""
+        if not message:
+            return
         formatted = self._dry_run_prefix(f"❌ Error: {message}")
         self._write_text(formatted, to_console=True)
         if self._dialog is not None:

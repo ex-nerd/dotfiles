@@ -3,20 +3,14 @@
 
 from __future__ import annotations
 
-import json
-import re
-import shlex
 import sys
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Literal, get_args
 
 from util.app import App
 from util.images import (
-    calculate_offset_from_timezone,
-    find_meta_value,
-    get_metadata_dict,
-    is_altitude_zero,
-    parse_datetime_string,
+    Exif,
+    Sidecar,
 )
 
 SupportedExt = Literal[
@@ -31,209 +25,44 @@ SupportedExt = Literal[
 ]
 
 
-def evaluate_creation_criteria(
-    meta_dict: dict[str, Any], app: App
-) -> tuple[list[str], list[str], bool, dict[str, Any]]:
-    """Evaluate image metadata for XMP sidecar creation and resolve tag values."""
-    reasons: list[str] = []
-    tags_to_export: set[str] = set()
-    include_altitude = True
-    resolved_values: dict[str, Any] = {}
-
-    # 1. Check GPS Coordinates
-    lat = find_meta_value(meta_dict, "GPSLatitude")
-    lon = find_meta_value(meta_dict, "GPSLongitude")
-    has_gps = (
-        lat is not None
-        and str(lat).strip() != ""
-        and lon is not None
-        and str(lon).strip() != ""
-    )
-
-    if has_gps:
-        reasons.append("GPS coordinates")
-        tags_to_export.update(["GPSLatitude", "GPSLongitude", "GPSVersionID"])
-
-        alt = find_meta_value(meta_dict, "GPSAltitude")
-        if is_altitude_zero(alt):
-            include_altitude = False
-        else:
-            tags_to_export.update(["GPSAltitude", "GPSAltitudeRef"])
-
-    # 2. Check Description
-    desc = find_meta_value(meta_dict, "Description") or find_meta_value(
-        meta_dict, "ImageDescription"
-    )
-    if desc is not None and str(desc).strip() != "":
-        reasons.append("Description")
-        tags_to_export.update(["Description", "ImageDescription"])
-
-    # 3. Check Date (Treat dates after 2002 as not set) & Append Timezone Offset
-    raw_dt = find_meta_value(meta_dict, "DateTimeOriginal") or find_meta_value(
-        meta_dict, "SubSecDateTimeOriginal"
-    )
-    subsec = find_meta_value(meta_dict, "SubSecDateTimeOriginal")
-    _, subsec_parsed, _ = parse_datetime_string(subsec)
-
-    if raw_dt:
-        base_dt, _, tz_orig = parse_datetime_string(raw_dt)
-        if not tz_orig:
-            raw_off = find_meta_value(meta_dict, "OffsetTimeOriginal")
-            _, _, tz_orig = parse_datetime_string(raw_off)
-
-        if base_dt:
-            year_match = re.match(r"^(\d{4})", base_dt)
-            if year_match:
-                year = int(year_match.group(1))
-                if year <= 2002:
-                    reasons.append(f"Date (Year {year} <= 2002)")
-
-                    effective_tz = tz_orig
-                    if not effective_tz:
-                        geo_tz = find_meta_value(meta_dict, "GeolocationTimeZone")
-                        if geo_tz:
-                            effective_tz = calculate_offset_from_timezone(
-                                str(geo_tz), base_dt, app=app
-                            )
-                            if effective_tz:
-                                reasons.append(
-                                    f"TimeZone Offset ({effective_tz} from {geo_tz})"
-                                )
-
-                    dt_value = f"{base_dt}{effective_tz}" if effective_tz else base_dt
-                    resolved_values["DateTimeOriginal"] = dt_value
-                    tags_to_export.add("DateTimeOriginal")
-
-                    if subsec_parsed:
-                        resolved_values["SubSecTimeOriginal"] = subsec_parsed
-                        tags_to_export.add("SubSecTimeOriginal")
-
-    # 4. Check & Backfill Location Fields
-    city = find_meta_value(meta_dict, "City") or find_meta_value(
-        meta_dict, "GeolocationCity"
-    )
-    if city:
-        if "City" not in reasons and not has_gps:
-            reasons.append(
-                "City (Geolocation)"
-                if not find_meta_value(meta_dict, "City")
-                else "City"
-            )
-        resolved_values["City"] = city
-        tags_to_export.add("City")
-
-    state = find_meta_value(meta_dict, "State") or find_meta_value(
-        meta_dict, "ProvinceState"
-    )
-    if state:
-        if "State" not in reasons and not has_gps:
-            reasons.append("State")
-        resolved_values["State"] = state
-        tags_to_export.add("State")
-
-    country = find_meta_value(meta_dict, "Country") or find_meta_value(
-        meta_dict, "GeolocationCountry"
-    )
-    if country:
-        if "Country" not in reasons and not has_gps:
-            reasons.append(
-                "Country (Geolocation)"
-                if not find_meta_value(meta_dict, "Country")
-                else "Country"
-            )
-        resolved_values["Country"] = country
-        tags_to_export.add("Country")
-
-    country_code = (
-        find_meta_value(meta_dict, "CountryCode")
-        or find_meta_value(meta_dict, "Country-Code")
-        or find_meta_value(meta_dict, "GeolocationCountryCode")
-    )
-    if country_code:
-        resolved_values["CountryCode"] = country_code
-        tags_to_export.add("CountryCode")
-
-    return reasons, list(tags_to_export), include_altitude, resolved_values
-
-
-def evaluate_and_create_sidecar(image_path: Path, app: App) -> str:
+def evaluate_and_create_sidecar(app: App, image_path: Path) -> str:
     """Evaluate a single image file and create (or preview in dry-run) an XMP sidecar."""
     assert app.args is not None
     force = bool(app.args.force)
 
-    xmp_path = Path(f"{image_path}.xmp")
-    meta = get_metadata_dict(image_path, app)
+    sidecar = Sidecar.for_image(image_path)
+    meta = Exif.read_dict(app, image_path)
+    if meta is None:
+        return "error"
 
-    app.debug(f"Inspecting Image: {image_path}")
-    if app.debug_enabled:
-        app.debug(json.dumps(meta, indent=4))
+    plan = Sidecar.evaluate_creation_criteria(app, meta)
 
-    match_reasons, tags_to_export, include_altitude, resolved_values = (
-        evaluate_creation_criteria(meta, app)
-    )
-
-    if not match_reasons:
+    if not plan.should_create:
         app.debug(f"No matching criteria found for {image_path.name}")
         return "skipped"
 
-    if xmp_path.exists() and not force:
-        app.debug(f"Sidecar already exists (use --force to overwrite): {xmp_path.name}")
+    if sidecar.exists and not force:
+        app.debug(
+            f"Sidecar already exists (use --force to overwrite): {sidecar.path.name}"
+        )
         return "skipped"
 
-    reason_str = ", ".join(match_reasons)
-    action_label = (
-        "Would overwrite" if (xmp_path.exists() and force) else "Would create"
-    )
-
-    cmd = [
-        "exiftool",
-        "-overwrite_original",
-        "-tagsFromFile",
-        str(image_path),
-        "-m",
-    ]
-
-    managed_tags = set(resolved_values.keys())
-    for tag in tags_to_export:
-        if tag in managed_tags:
-            continue
-        cmd.append(f"-{tag}")
-
-    for tag, val in resolved_values.items():
-        if val is not None:
-            cmd.append(f"-{tag}={val}")
-
-    cmd.append(str(xmp_path))
-
-    if app.dry_run or app.debug_enabled:
-        app.debug(f"ExifTool Command:\n  {shlex.join(cmd)}")
-
     if app.dry_run:
-        app.info(
-            f"{action_label} sidecar: {xmp_path.name} (Triggered by: {reason_str})"
-        )
-        app.debug(f"Resolved Location/Timezone values: {resolved_values}")
-        app.debug(f"Include altitude: {include_altitude}")
+        # Leaving this in for now but I think much of this section is now redundant now that Exif.copy and even info/debug statements are aware of dry-run mode
+        action_label = "Would overwrite" if sidecar.exists else "Would create"
+        Exif.copy(app, src=image_path, dst=sidecar.path, overrides=plan.overrides)
+        app.info(f"{action_label} sidecar: {sidecar.path.name}")
+        app.debug(f"Overrides: {plan.overrides}")
         return "would_create"
 
-    action_verb = "Overwriting" if xmp_path.exists() else "Creating"
-    app.info(f"{action_verb} sidecar: {xmp_path.name} (Triggered by: {reason_str})")
+    action_verb = "Overwriting" if sidecar.exists else "Creating"
+    app.info(f"{action_verb} sidecar: {sidecar.path.name}")
 
-    if not app.run_cmd(cmd):
+    if not Exif.copy(app, src=image_path, dst=sidecar.path, overrides=plan.overrides):
         app.error(f"Failed to create sidecar for {image_path.name}")
         return "error"
 
-    if not include_altitude:
-        strip_cmd = [
-            "exiftool",
-            "-overwrite_original",
-            "-GPSAltitude=",
-            "-GPSAltitudeRef=",
-            str(xmp_path),
-        ]
-        app.run_cmd(strip_cmd, quiet=True)
-
-    app.created(xmp_path.name)
+    app.created(sidecar.path.name)
     return "created"
 
 
@@ -284,7 +113,7 @@ def process_files(app: App, sorted_files: list[Path] | None) -> dict[str, int]:
             app.warn("Cancelled by user.")
             break
 
-        outcome = evaluate_and_create_sidecar(src, app)
+        outcome = evaluate_and_create_sidecar(app, src)
         if outcome in counts:
             counts[outcome] += 1
 
@@ -321,15 +150,19 @@ def build_app(argv: list[str] | None = None) -> App:
         argv=argv if argv is not None else sys.argv[1:],
         required_tools=("exiftool",),
     )
+    xmp_group = app.argument_group("Sidecar Options")
     app.add_argument(
         "-r",
         "--recursive",
+        group=xmp_group,
         action="store_true",
         help="Process nested subdirectories when given directory inputs",
     )
     app.add_argument(
         "--force",
+        group=xmp_group,
         action="store_true",
+        prompt=True,
         help="Overwrite existing XMP sidecar files if they already exist.",
     )
     return app
