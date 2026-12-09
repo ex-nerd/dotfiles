@@ -81,7 +81,7 @@ brew "nano"
 brew "direnv"
 brew "mise"
 brew "uv"
-brew "pipx"
+#brew "pipx"
 
 # Developer tools
 brew "ansible"
@@ -102,7 +102,7 @@ brew "sqlite"
 brew "ffmpeg"
 cask "vlc"
 cask "plex"
-brew "imagemagick"
+brew "imagemagick-full" # make sure to grab all image formats
 brew "exiftool"
 brew "imageoptim-cli"
 brew "pngquant"
