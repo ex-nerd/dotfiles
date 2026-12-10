@@ -203,9 +203,8 @@ for dir in \
 done
 
 # My user directories, at the front of PATH (in this priority order:
-# ~/.local/bin, ~/bin, ~/dotfiles). Prepended in reverse because prepend_path
-# puts each entry at the front.
-prepend_path ~/dotfiles
+# ~/.local/bin, ~/bin). Prepended in reverse because prepend_path puts
+# each entry at the front.
 prepend_path ~/bin
 prepend_path ~/.local/bin
 

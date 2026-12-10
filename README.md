@@ -1,9 +1,7 @@
-# Miscellaneous Scripts
+# Dotfiles
 
-This repository contains my personal assortment of shell configuration and
-utility scripts that don't really make sense to put into a standalone package.
-I've posted them here to share with friends, and just in case anyone else might
-find them useful.
+This repository contains my personal assortment of shell and system environment
+configuration files.
 
 ## Shell configuration
 
@@ -27,6 +25,5 @@ that can't simply clone this repository.
 
 ## Utility Scripts
 
-Pretty much everything else in this repo is some form of utility script written
-in python or bash. Any documentation for these is in the scripts themselves.
-There are a handful of shared python libraries in the `util/` directory.
+This repository used to include a bunch of miscellaneous utility scripts, which
+are now in their own repository: https://github.com/ex-nerd/scripts

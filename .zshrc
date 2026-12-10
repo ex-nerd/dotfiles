@@ -136,7 +136,7 @@ for _dir in \
   path=( "$_dir" $path )
 done
 
-path=( ~/.local/bin ~/bin ~/dotfiles $path )
+path=( ~/.local/bin ~/bin $path )
 
 if [[ -d "$HOME/go" ]]; then
     typeset -TUx GOPATH gopath
